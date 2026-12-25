@@ -26,6 +26,7 @@ import { useWorkspaceStore } from '../../stores/workspaceStore';
 import {
   mergePdfs,
   splitPdf,
+  parsePageRange,
   rotatePages,
   addWatermark,
   addPageNumbers,
@@ -34,6 +35,7 @@ import {
   convertMarkdownToPdf,
   convertImagesToPdf
 } from '../../services/pdfEngine';
+import { PDFDocument } from 'pdf-lib';
 import { performOcr } from '../../services/ocrEngine';
 import { ToolDefinition } from '../../types/tools';
 import { SAMPLE_DOCUMENTS } from '../../data/sampleDocuments';
@@ -54,6 +56,7 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
   const [progressText, setProgressText] = useState('');
   const [resultBlob, setResultBlob] = useState<Blob | null>(null);
   const [resultFilename, setResultFilename] = useState('');
+  const [splitResultFiles, setSplitResultFiles] = useState<{ name: string; blob: Blob }[]>([]);
   const [extractedOcrText, setExtractedOcrText] = useState('');
 
   // Tool-specific parameters
@@ -61,6 +64,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
   const [watermarkOpacity, setWatermarkOpacity] = useState(0.25);
   const [compressLevel, setCompressLevel] = useState<'recommended' | 'extreme'>('recommended');
   const [splitPageRange, setSplitPageRange] = useState('1');
+  const [splitMode, setSplitMode] = useState<'selected' | 'every' | 'fixed'>('selected');
+  const [splitFixedSize, setSplitFixedSize] = useState(1);
   const [protectPassword, setProtectPassword] = useState('');
   const [pageNumberPosition, setPageNumberPosition] = useState<'bottom-center' | 'bottom-right' | 'top-right'>('bottom-center');
   const [markdownContent, setMarkdownContent] = useState('# Clinical Summary Report\n\n- Patient evaluated with standard cardiac biomarker profile.\n- Hemodynamic stability confirmed.');
@@ -75,6 +80,8 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
   const handleExecuteTool = async () => {
     setIsProcessing(true);
     setProgressText('Processing PDF...');
+    setResultBlob(null);
+    setSplitResultFiles([]);
 
     try {
       let targetBytes: Uint8Array | null = null;
@@ -114,9 +121,59 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
         outputBytes = await mergePdfs(buffers);
         outName = 'merged_unified_document.pdf';
       } else if (tool.id === 'split-pdf' && targetBytes) {
-        const parts = await splitPdf(targetBytes, [[0], [1]]);
-        outputBytes = parts[0]?.bytes || targetBytes;
-        outName = 'split_page_1.pdf';
+        const sourceDoc = await PDFDocument.load(targetBytes, { ignoreEncryption: true });
+        const pageCount = sourceDoc.getPageCount();
+        let pageGroups: number[][];
+
+        if (splitMode === 'selected') {
+          pageGroups = [parsePageRange(splitPageRange, pageCount)];
+        } else if (splitMode === 'every') {
+          pageGroups = Array.from({ length: pageCount }, (_, index) => [index]);
+        } else {
+          const requestedSize = Number(splitFixedSize);
+          const size = Number.isFinite(requestedSize)
+            ? Math.max(1, Math.floor(requestedSize))
+            : 1;
+          pageGroups = [];
+          for (let start = 0; start < pageCount; start += size) {
+            pageGroups.push(
+              Array.from({ length: Math.min(size, pageCount - start) }, (_, offset) => start + offset)
+            );
+          }
+        }
+
+        const parts = await splitPdf(targetBytes, pageGroups);
+        const splitFiles = parts.map((part) => ({
+          name: part.name,
+          blob: new Blob([part.bytes.slice().buffer], { type: 'application/pdf' }),
+        }));
+        setSplitResultFiles(splitFiles);
+
+        for (const part of parts) {
+          const partName = part.name;
+          const partDoc = await PDFDocument.load(part.bytes);
+          await addDocument(
+            {
+              id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+              name: partName,
+              sizeBytes: part.bytes.byteLength,
+              pageCount: partDoc.getPageCount(),
+              category: 'general',
+              tags: [tool.name, 'Generated'],
+              isStarred: false,
+              isDeleted: false,
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+            },
+            part.bytes
+          );
+        }
+
+        addToast({
+          type: 'success',
+          title: 'PDF Split Completed',
+          message: `${parts.length} ${parts.length === 1 ? 'file' : 'files'} are ready to download.`,
+        });
       } else if (tool.id === 'rotate-pdf' && targetBytes) {
         outputBytes = await rotatePages(targetBytes, [0, 1, 2], 90);
         outName = `rotated_${filename}`;
@@ -221,6 +278,21 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadAllSplitFiles = () => {
+    splitResultFiles.forEach((file, index) => {
+      window.setTimeout(() => {
+        const url = URL.createObjectURL(file.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = file.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, index * 180);
+    });
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fade-in text-xs">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden animate-slide-up">
@@ -292,6 +364,59 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
           )}
 
           {/* Tool specific settings */}
+          {tool.id === 'split-pdf' && (
+            <div className="space-y-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Split Method
+                </label>
+                <select
+                  value={splitMode}
+                  onChange={(e) => setSplitMode(e.target.value as 'selected' | 'every' | 'fixed')}
+                  className="input py-1.5 text-xs"
+                >
+                  <option value="selected">Extract selected pages</option>
+                  <option value="every">Split into one page per file</option>
+                  <option value="fixed">Split every N pages</option>
+                </select>
+              </div>
+
+              {splitMode === 'selected' && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Pages
+                  </label>
+                  <input
+                    type="text"
+                    value={splitPageRange}
+                    onChange={(e) => setSplitPageRange(e.target.value)}
+                    placeholder="Example: 1-3, 5, 8-10"
+                    className="input py-1.5 text-xs"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    Use commas and hyphen ranges. Pages are combined into one PDF.
+                  </p>
+                </div>
+              )}
+
+              {splitMode === 'fixed' && (
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Pages per file
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={splitFixedSize}
+                    onChange={(e) => setSplitFixedSize(Number(e.target.value))}
+                    className="input py-1.5 text-xs"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           {tool.id === 'add-watermark' && (
             <div className="space-y-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
               <div>
@@ -376,6 +501,30 @@ export const ToolRunnerModal: React.FC<ToolRunnerModalProps> = ({ tool, onClose 
           )}
 
           {/* Result Action Bar if completed */}
+          {splitResultFiles.length > 0 && (
+            <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-3 animate-slide-up">
+              <div className="flex items-center gap-2 text-emerald-900 font-bold">
+                <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                <span>{splitResultFiles.length} PDF {splitResultFiles.length === 1 ? 'file' : 'files'} ready</span>
+              </div>
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                {splitResultFiles.map((file) => (
+                  <div key={file.name} className="flex items-center justify-between gap-2 rounded-lg bg-white border border-emerald-100 px-2.5 py-2">
+                    <span className="truncate text-emerald-900">{file.name}</span>
+                    <span className="shrink-0 text-emerald-700">{(file.blob.size / 1024).toFixed(0)} KB</span>
+                  </div>
+                ))}
+              </div>
+              <button
+                onClick={handleDownloadAllSplitFiles}
+                className="btn-primary text-xs py-2 px-4 w-full"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download {splitResultFiles.length === 1 ? 'File' : 'All Files'}
+              </button>
+            </div>
+          )}
+
           {resultBlob && (
             <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-3 animate-slide-up">
               <div className="flex items-center gap-2 text-emerald-900 font-bold">
