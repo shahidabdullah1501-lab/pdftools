@@ -1,6 +1,42 @@
 import { PDFDocument, rgb, degrees, StandardFonts, PageSizes } from 'pdf-lib';
 import { EditorAnnotation, PageNumberOptions, WatermarkOptions } from '../types/pdf';
 
+export function parsePageRange(range: string, pageCount: number): number[] {
+  const indices = new Set<number>();
+  const parts = range.split(',').map((part) => part.trim()).filter(Boolean);
+
+  if (parts.length === 0) {
+    throw new Error('Enter at least one page or page range.');
+  }
+
+  for (const part of parts) {
+    if (/^\d+$/.test(part)) {
+      const page = Number(part);
+      if (page < 1 || page > pageCount) {
+        throw new Error(`Page ${page} is outside this PDF (${pageCount} pages).`);
+      }
+      indices.add(page - 1);
+      continue;
+    }
+
+    const match = part.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (!match) {
+      throw new Error(`Invalid page range "${part}". Use values like 1-3, 5, 8-10.`);
+    }
+
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    if (start < 1 || end < start || end > pageCount) {
+      throw new Error(`Invalid range "${part}" for a ${pageCount}-page PDF.`);
+    }
+    for (let page = start; page <= end; page++) {
+      indices.add(page - 1);
+    }
+  }
+
+  return Array.from(indices).sort((a, b) => a - b);
+}
+
 /**
  * Merge multiple PDF byte arrays into a single unified PDF
  */
@@ -24,10 +60,16 @@ export async function splitPdf(
   pageGroups: number[][]
 ): Promise<{ name: string; bytes: Uint8Array }[]> {
   const srcDoc = await PDFDocument.load(pdfBuffer, { ignoreEncryption: true });
+  const pageCount = srcDoc.getPageCount();
   const results: { name: string; bytes: Uint8Array }[] = [];
 
   for (let i = 0; i < pageGroups.length; i++) {
-    const indices = pageGroups[i];
+    const indices = pageGroups[i].filter(
+      (index, position, all) => all.indexOf(index) === position && index >= 0 && index < pageCount
+    );
+    if (indices.length === 0) {
+      throw new Error(`Split part ${i + 1} does not contain a valid page.`);
+    }
     const newDoc = await PDFDocument.create();
     const copied = await newDoc.copyPages(srcDoc, indices);
     for (const page of copied) {
